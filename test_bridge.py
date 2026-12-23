@@ -188,6 +188,66 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(job.instruction, suffix)
         self.assertIn(suffix, bridge.prompt(job))
 
+    def test_html_wrapped_triggers(self) -> None:
+        cases = (
+            (
+                "<p>@bb first paragraph</p>\n<p>second paragraph</p>",
+                "first paragraph\n\nsecond paragraph",
+            ),
+            (
+                "<p>@bb first</p><p>second</p>",
+                "first\n\nsecond",
+            ),
+            (
+                "<p>@bb line one<br>line two<br/>line three</p>",
+                "line one\nline two\nline three",
+            ),
+            (
+                "<p>@bb check &amp; compare &lt;a&gt; &gt; &#39;b&#39;</p>",
+                "check & compare <a> > 'b'",
+            ),
+            (
+                '<p>@bb check <a href="https://example.com">https://example.com</a></p>',
+                "check https://example.com",
+            ),
+            (
+                "<p>@bb do:</p>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>",
+                "do:\n\n- one\n- two",
+            ),
+            (
+                "<p>@bb do:</p>\n<ul>\n<li><p>one</p></li>\n<li><p>two</p></li>\n</ul>",
+                "do:\n\n- one\n\n- two",
+            ),
+            (
+                "@bb literal <p> and &amp; stay verbatim",
+                "literal <p> and &amp; stay verbatim",
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                job = bridge.trigger(
+                    message(text=text), "server", [], 0, PromptMode.SELF_CONTAINED
+                )
+                assert job is not None
+                self.assertEqual(job.instruction, expected)
+
+    def test_html_non_triggers(self) -> None:
+        for text in (
+            "<p> @bb leading space</p>",
+            "<p>@bb</p>",
+            "<p>@bb   </p>",
+            "<p>@bb</p>\n<p>next paragraph</p>",
+            "<p>someone said @bb investigate</p>",
+            "<blockquote><p>@bb quoted</p></blockquote>",
+            "<pre><code>@bb code</code></pre>",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    bridge.trigger(
+                        message(text=text), "server", [], 0, PromptMode.SELF_CONTAINED
+                    )
+                )
+
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -460,6 +520,25 @@ else:
                     await self.runner.run()
         self.assertEqual(watch.await_count, 2)
         sleep.assert_awaited_once_with(1)
+
+    async def test_html_wrapped_event_spawns(self) -> None:
+        sent = message(
+            id="html-1",
+            text="<p>@bb draft a reply</p>\n<p>Hello from Martina</p>",
+        )
+        event: dict[str, object] = {
+            "type": "message.upserted",
+            "chatID": sent["chatID"],
+            "entries": [sent],
+        }
+        with patch(
+            "bridge.command", new=AsyncMock(return_value=spawn_response())
+        ) as command:
+            await self.runner.event(event)
+        command.assert_awaited_once()
+        assert command.await_args is not None
+        _, spawned_prompt = cast(tuple[list[str], str], command.await_args.args)
+        self.assertIn('"draft a reply\n\nHello from Martina"', spawned_prompt)
 
     async def test_single_instance_lock(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "Another bridge"):

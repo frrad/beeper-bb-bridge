@@ -9,6 +9,7 @@ import contextlib
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from html.parser import HTMLParser
 import json
 import logging
 import os
@@ -50,6 +51,82 @@ def timestamp(value: object) -> float | None:
         return None
 
 
+class _HTMLTextExtractor(HTMLParser):
+    _BLOCK_TAGS = frozenset(
+        {
+            "p",
+            "div",
+            "blockquote",
+            "pre",
+            "ul",
+            "ol",
+            "li",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: list[str] = []
+        self._pending_break = ""
+
+    def _flush_break(self) -> None:
+        if self._pending_break and self._parts:
+            self._parts.append(self._pending_break)
+        self._pending_break = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "br":
+            self._pending_break = ""
+            self._parts.append("\n")
+        elif tag == "li":
+            if self._parts and not self._pending_break:
+                self._pending_break = "\n"
+            self._flush_break()
+            self._parts.append("- ")
+        elif tag in self._BLOCK_TAGS and self._parts:
+            if not self._parts[-1].endswith("- ") and self._pending_break != "\n\n":
+                self._pending_break = "\n\n"
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "li":
+            if not self._pending_break:
+                self._pending_break = "\n"
+        elif tag in self._BLOCK_TAGS and self._parts:
+            self._pending_break = "\n\n"
+
+    def handle_data(self, data: str) -> None:
+        if self._pending_break and not data.strip():
+            return
+        self._flush_break()
+        self._parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self._parts)
+
+
+def _normalize_text(text: str) -> str:
+    if text.startswith(PREFIX) or not text.startswith("<p>"):
+        return text
+    extractor = _HTMLTextExtractor()
+    extractor.feed(text)
+    extractor.close()
+    return extractor.text()
+
+
+def extract_instruction(text: str) -> str | None:
+    normalized = _normalize_text(text)
+    if not normalized.startswith(PREFIX):
+        return None
+    instruction = normalized[len(PREFIX) :]
+    return instruction if instruction.strip() else None
+
+
 def trigger(
     value: object, target: str, chats: list[str], since: float, prompt_mode: PromptMode
 ) -> Job | None:
@@ -64,11 +141,10 @@ def trigger(
     when = timestamp(message.timestamp)
     if when is None or when < since or (chats and message.chatID not in chats):
         return None
-    text = message.text
-    if text is None or not text.startswith(PREFIX):
+    if message.text is None:
         return None
-    instruction = text[len(PREFIX) :]
-    if not instruction.strip():
+    instruction = extract_instruction(message.text)
+    if instruction is None:
         return None
     assert message.timestamp is not None
     source = Source(
@@ -413,7 +489,7 @@ class Bridge:
         for message in entries:
             if message.isSender is False:
                 continue
-            if message.text is not None and not message.text.startswith(PREFIX):
+            if message.text is not None and extract_instruction(message.text) is None:
                 continue
             updates: dict[str, object] = {"chatID": event.chatID}
             message = message.model_copy(update=updates)
